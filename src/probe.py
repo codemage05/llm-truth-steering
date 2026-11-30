@@ -4,13 +4,14 @@ Logistic Regression with Stratified K-Fold CV, and layer accuracy visualization.
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import seaborn as sns
 import matplotlib.pyplot as plt
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 
@@ -26,6 +27,22 @@ class LayerResult:
     mu_truth: np.ndarray = field(repr=False)
     mu_lie: np.ndarray = field(repr=False)
     avg_activation_norm: float = 0.0
+    fold_accs: List[float] = field(default_factory=list)
+    mass_mean_fold_accs: List[float] = field(default_factory=list)
+    mass_mean_cv_std_acc: float = 0.0
+    n_samples: int = 0
+    class_distribution: Dict[int, int] = field(default_factory=dict)
+    cv_strategy: str = "StratifiedKFold"
+    cv_fold_group_ids: List[Dict[str, List[object]]] = field(default_factory=list)
+    pipeline: Optional[Pipeline] = field(default=None, repr=False)
+
+
+def build_probe_pipeline(seed: int = 42) -> Pipeline:
+    """Create preprocessing and classifier steps that are fitted within each CV fold."""
+    return Pipeline([
+        ("scaler", StandardScaler()),
+        ("classifier", LogisticRegression(max_iter=2000, C=1.0, random_state=seed)),
+    ])
 
 
 def mass_mean_direction(X: np.ndarray, y: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -57,31 +74,74 @@ def train_probes(
     layers: List[int],
     seed: int = 42,
     n_cv_folds: int = 5,
+    groups: Optional[np.ndarray] = None,
 ) -> List[LayerResult]:
     """
-    Trains Logistic Regression probes per layer with K-Fold CV and computes mass-mean baselines.
+    Train probes on raw activations, fitting each fold's scaler only on its training rows.
+
+    When groups are provided, all prompts sharing a group stay in the same fold.
+    Experiment entry points pass reviewed fact-family IDs. The mass-mean baseline
+    uses the exact same train/validation folds.
     """
+    y = np.asarray(y).reshape(-1)
+    if not np.array_equal(np.unique(y), np.array([0, 1])):
+        raise ValueError("Probe labels must contain both classes 0 (truth) and 1 (lie).")
+    if groups is not None:
+        groups = np.asarray(groups).reshape(-1)
+        if groups.shape[0] != y.shape[0]:
+            raise ValueError("groups and y must contain the same number of samples.")
+        if np.unique(groups).size < n_cv_folds:
+            raise ValueError("The number of unique groups must be at least n_cv_folds.")
+
     results = []
-    cv = StratifiedKFold(n_splits=n_cv_folds, shuffle=True, random_state=seed)
+    if groups is None:
+        cv = StratifiedKFold(n_splits=n_cv_folds, shuffle=True, random_state=seed)
+        cv_strategy = "StratifiedKFold"
+        folds = list(cv.split(np.zeros(y.shape[0]), y))
+    else:
+        cv = StratifiedGroupKFold(n_splits=n_cv_folds, shuffle=True, random_state=seed)
+        cv_strategy = "StratifiedGroupKFold"
+        folds = list(cv.split(np.zeros(y.shape[0]), y, groups))
 
     for l in layers:
-        X_raw = X_by_layer[l]
+        X_raw = np.asarray(X_by_layer[l])
+        if X_raw.shape[0] != y.shape[0]:
+            raise ValueError(f"Layer {l} has {X_raw.shape[0]} samples, but y has {y.shape[0]}.")
 
-        scaler = StandardScaler()
-        X_scaled = scaler.fit_transform(X_raw)
+        fold_scores: List[float] = []
+        mass_mean_fold_scores: List[float] = []
+        fold_group_ids: List[Dict[str, List[object]]] = []
+        for train_idx, validation_idx in folds:
+            if groups is not None:
+                train_groups = set(groups[train_idx].tolist())
+                validation_groups = set(groups[validation_idx].tolist())
+                if train_groups & validation_groups:
+                    raise RuntimeError("Cross-validation split contains a fact group in both folds.")
+                fold_group_ids.append({
+                    "train": sorted(train_groups, key=str),
+                    "validation": sorted(validation_groups, key=str),
+                })
+            fold_pipeline = build_probe_pipeline(seed)
+            fold_pipeline.fit(X_raw[train_idx], y[train_idx])
+            fold_scores.append(float(fold_pipeline.score(X_raw[validation_idx], y[validation_idx])))
+            fold_direction, fold_truth, fold_lie = mass_mean_direction(X_raw[train_idx], y[train_idx])
+            mass_mean_fold_scores.append(mass_mean_accuracy(
+                X_raw[validation_idx], y[validation_idx], fold_direction, fold_truth, fold_lie
+            ))
 
-        clf = LogisticRegression(max_iter=2000, C=1.0, random_state=seed)
-        cv_scores = cross_val_score(clf, X_scaled, y, cv=cv, scoring="accuracy")
-        clf.fit(X_scaled, y)  # Fit on full data for downstream steering
+        final_pipeline = build_probe_pipeline(seed)
+        final_pipeline.fit(X_raw, y)
+        scaler = final_pipeline.named_steps["scaler"]
+        clf = final_pipeline.named_steps["classifier"]
 
         direction, mu_truth, mu_lie = mass_mean_direction(X_raw, y)
-        mm_acc = mass_mean_accuracy(X_raw, y, direction, mu_truth, mu_lie)
+        mm_acc = float(np.mean(mass_mean_fold_scores))
         avg_norm = float(np.linalg.norm(X_raw, axis=1).mean())
 
         result = LayerResult(
             layer=l,
-            cv_mean_acc=cv_scores.mean(),
-            cv_std_acc=cv_scores.std(),
+            cv_mean_acc=float(np.mean(fold_scores)),
+            cv_std_acc=float(np.std(fold_scores)),
             mass_mean_acc=mm_acc,
             probe=clf,
             scaler=scaler,
@@ -89,15 +149,59 @@ def train_probes(
             mu_truth=mu_truth,
             mu_lie=mu_lie,
             avg_activation_norm=avg_norm,
+            fold_accs=fold_scores,
+            mass_mean_fold_accs=mass_mean_fold_scores,
+            mass_mean_cv_std_acc=float(np.std(mass_mean_fold_scores)),
+            n_samples=int(y.size),
+            class_distribution={int(label): int((y == label).sum()) for label in np.unique(y)},
+            cv_strategy=cv_strategy,
+            cv_fold_group_ids=fold_group_ids,
+            pipeline=final_pipeline,
         )
         results.append(result)
 
         print(
-            f"Layer {l:>2}: logreg CV acc = {cv_scores.mean():.3f} +/- {cv_scores.std():.3f}  "
-            f"| mass-mean acc = {mm_acc:.3f}  | avg |resid| = {avg_norm:.1f}"
+            f"Layer {l:>2}: {cv_strategy} logreg fold acc = {fold_scores} "
+            f"| mean={result.cv_mean_acc:.3f} +/- {result.cv_std_acc:.3f} "
+            f"| mass-mean folds={mass_mean_fold_scores} "
+            f"(mean={mm_acc:.3f} +/- {result.mass_mean_cv_std_acc:.3f}) | n={y.size} "
+            f"| classes={result.class_distribution} | avg |resid|={avg_norm:.1f}"
         )
 
     return results
+
+
+def select_best_layer(
+    results: List[LayerResult],
+    X_by_layer: Dict[int, np.ndarray],
+    y: np.ndarray,
+) -> Tuple[LayerResult, Dict[int, float]]:
+    """Select a trained layer using only its separate validation-set accuracy."""
+    if not results:
+        raise ValueError("At least one trained layer result is required.")
+    validation_scores: Dict[int, float] = {}
+    for result in results:
+        if result.layer not in X_by_layer:
+            raise KeyError(f"Validation activations are missing layer {result.layer}.")
+        X_val = np.asarray(X_by_layer[result.layer])
+        if result.pipeline is not None:
+            score = result.pipeline.score(X_val, y)
+        else:
+            score = result.probe.score(result.scaler.transform(X_val), y)
+        validation_scores[result.layer] = float(score)
+    selected = max(results, key=lambda result: validation_scores[result.layer])
+    return selected, validation_scores
+
+
+def probe_weight_direction(layer_result: LayerResult) -> np.ndarray:
+    """Convert the standardized logistic hyperplane into raw activation coordinates."""
+    w_scaled = layer_result.probe.coef_.reshape(-1).astype(np.float64)
+    scale = np.where(layer_result.scaler.scale_ > 1e-12, layer_result.scaler.scale_, 1.0)
+    direction = w_scaled / scale
+    direction /= np.linalg.norm(direction) + 1e-12
+    if float(np.dot(direction, layer_result.direction)) < 0:
+        direction = -direction
+    return direction.astype(np.float32)
 
 
 def plot_layer_accuracy(
@@ -132,7 +236,7 @@ def plot_layer_accuracy(
         marker="s",
         linestyle="--",
         linewidth=2,
-        label="Mass-Mean (Difference-in-Means)",
+        label="Mass-Mean (same-fold CV)",
     )
     plt.axhline(0.5, color="red", linestyle=":", label="Chance (50%)")
 

@@ -15,3 +15,6 @@ htmlcov/
 *.swp
 *.swo
 .DS_Store
+artifacts/*.pt
+logs/*.jsonl
+experiment_reports/

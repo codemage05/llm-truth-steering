@@ -32,11 +32,13 @@ Conventions (shared with the rest of the repo)
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import time
 import warnings
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, NamedTuple, Optional, Union
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Union
 
 import numpy as np
 import torch
@@ -54,6 +56,19 @@ DECEPTIVE_LABEL: int = LABEL_MAP["lie"]
 
 _VALID_ACTIVATIONS = ("relu", "topk", "jumprelu")
 _VALID_NORMALIZATIONS = ("std", "frequency", "none")
+
+
+def sae_configuration_signature(
+    sae_config: Mapping[str, Any],
+    training_config: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Return a stable identity for an SAE architecture and its training settings."""
+    payload = {
+        "sae": dict(sae_config),
+        "training": dict(training_config or {}),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -229,7 +244,13 @@ class SparseAutoencoder(nn.Module):
         self.register_buffer("threshold", torch.zeros(d_sae))  # used only by JumpReLU
 
         self.training_stats: Optional[SAEMetrics] = None
+        self.training_config: Dict[str, Any] = {}
+        self.configuration_signature = sae_configuration_signature(
+            asdict(self.cfg), self.training_config
+        )
         self.source: str = "native"
+        self.selected_epoch: Optional[int] = None
+        self.validation_explained_variance: Optional[float] = None
         self.reset_parameters(seed)
 
     # -- properties --------------------------------------------------------
@@ -325,14 +346,51 @@ class SparseAutoencoder(nn.Module):
     # -- persistence -------------------------------------------------------
 
     def save(self, path: str) -> None:
-        torch.save({"cfg": asdict(self.cfg), "state_dict": self.state_dict(), "source": self.source}, path)
+        training_config = self.training_config
+        signature = sae_configuration_signature(asdict(self.cfg), training_config)
+        self.configuration_signature = signature
+        torch.save({
+            "cfg": asdict(self.cfg),
+            "state_dict": self.state_dict(),
+            "source": self.source,
+            "selected_epoch": self.selected_epoch,
+            "validation_explained_variance": self.validation_explained_variance,
+            "training_config": training_config,
+            "configuration_signature": signature,
+        }, path)
 
     @classmethod
-    def load(cls, path: str, device: Optional[Union[str, torch.device]] = None) -> "SparseAutoencoder":
+    def load(
+        cls,
+        path: str,
+        device: Optional[Union[str, torch.device]] = None,
+        expected_configuration: Optional[Mapping[str, Any]] = None,
+    ) -> "SparseAutoencoder":
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        training_config = ckpt.get("training_config", {})
+        signature = sae_configuration_signature(ckpt["cfg"], training_config)
+        stored_signature = ckpt.get("configuration_signature")
+        if stored_signature is not None and stored_signature != signature:
+            raise ValueError("SAE checkpoint configuration signature does not match its contents.")
+        if expected_configuration is not None:
+            combined_configuration = {**ckpt["cfg"], **training_config}
+            mismatches = {
+                key: (combined_configuration.get(key), expected)
+                for key, expected in expected_configuration.items()
+                if combined_configuration.get(key) != expected
+            }
+            if mismatches:
+                raise ValueError(
+                    f"SAE checkpoint configuration does not match the requested configuration: "
+                    f"{mismatches}."
+                )
         sae = cls(**ckpt["cfg"])
         sae.load_state_dict(ckpt["state_dict"])
         sae.source = ckpt.get("source", "native")
+        sae.selected_epoch = ckpt.get("selected_epoch")
+        sae.validation_explained_variance = ckpt.get("validation_explained_variance")
+        sae.training_config = training_config
+        sae.configuration_signature = signature
         return sae.to(resolve_device(device)).eval()
 
     # -- sae-lens interop --------------------------------------------------
@@ -449,6 +507,7 @@ def train_sae(
     lr: float = 1e-3,
     *,
     layer: Optional[int] = None,
+    validation_activations: Optional[ActivationsInput] = None,
     batch_size: int = 256,
     activation: str = "relu",
     k: Optional[int] = None,
@@ -464,13 +523,34 @@ def train_sae(
     dead latents), unit-norm decoder projection after every step, and gradient
     clipping. Initialization and minibatch order come from a seeded CPU generator,
     so runs are reproducible on CPU (and on GPU up to kernel-level nondeterminism).
+    When validation activations are supplied, restore the epoch with the best
+    validation explained variance; validation data never enters gradient updates.
     """
     X = _as_float_tensor(_select_layer(activations, layer))
+    X_validation = (
+        _as_float_tensor(_select_layer(validation_activations, layer))
+        if validation_activations is not None else None
+    )
+    if X_validation is not None and X_validation.shape[1] != X.shape[1]:
+        raise ValueError("Training and validation activation widths must match.")
     n_samples, d_model = X.shape
     d_sae = int(d_model * expansion_factor)
     dev = resolve_device(device)
 
     sae = SparseAutoencoder(d_model, d_sae, activation=activation, k=k, seed=seed)
+    sae.training_config = {
+        "expansion_factor": int(expansion_factor),
+        "l1_coeff": float(l1_coeff),
+        "epochs": int(epochs),
+        "lr": float(lr),
+        "batch_size": int(batch_size),
+        "seed": int(seed),
+        "activation": activation,
+        "k": int(k) if k is not None else None,
+    }
+    sae.configuration_signature = sae_configuration_signature(
+        asdict(sae.cfg), sae.training_config
+    )
     with torch.no_grad():
         mean_norm = X.norm(dim=-1).mean().clamp_min(1e-8)
         sae.input_scale.fill_(math.sqrt(d_model) / float(mean_norm))
@@ -488,6 +568,9 @@ def train_sae(
     history: List[float] = []
     step = 0
     t0 = time.perf_counter()
+    best_validation_ev = float("-inf")
+    best_epoch: Optional[int] = None
+    best_state: Optional[Dict[str, torch.Tensor]] = None
 
     if verbose:
         print(
@@ -516,6 +599,15 @@ def train_sae(
             step += 1
 
         history.append(epoch_loss / n_samples)
+        if X_validation is not None:
+            validation_metrics = evaluate_sae(sae, X_validation)
+            if validation_metrics.explained_variance > best_validation_ev:
+                best_validation_ev = validation_metrics.explained_variance
+                best_epoch = epoch + 1
+                best_state = {
+                    name: value.detach().cpu().clone()
+                    for name, value in sae.state_dict().items()
+                }
         if verbose and ((epoch + 1) % log_every == 0 or epoch == 0):
             with torch.no_grad():
                 l0 = float((out.z > 0).sum(dim=-1).float().mean())
@@ -524,6 +616,15 @@ def train_sae(
                 f"| mse={losses['mse'].detach().item():.4f} | L0(batch)={l0:.1f}"
             )
 
+    if best_state is not None:
+        sae.load_state_dict(best_state)
+        sae.selected_epoch = best_epoch
+        sae.validation_explained_variance = best_validation_ev
+        if verbose:
+            print(
+                f"[SAE] Restored validation-selected checkpoint from epoch {best_epoch} "
+                f"(EV={best_validation_ev:.4f})."
+            )
     sae.eval()
     metrics = evaluate_sae(sae, X)
     metrics.train_time_s = time.perf_counter() - t0
@@ -559,6 +660,7 @@ def load_or_train_sae(
     *,
     pretrained_release: Optional[str] = None,
     pretrained_sae_id: Optional[str] = None,
+    validation_activations: Optional[ActivationsInput] = None,
     activation: str = "relu",
     k: Optional[int] = None,
     batch_size: int = 256,
@@ -642,6 +744,7 @@ def load_or_train_sae(
         l1_coeff=l1_coeff,
         epochs=epochs,
         lr=lr,
+        validation_activations=validation_activations,
         batch_size=batch_size,
         activation=activation,
         k=k,
