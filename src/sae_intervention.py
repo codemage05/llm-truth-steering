@@ -62,6 +62,8 @@ class ResidualStreamEdit:
         self._ratio_sum = 0.0
         self._norm_sum = 0.0
         self._count = 0
+        self._attention_mask: Optional[torch.Tensor] = None
+        self._generation_active_mask: Optional[torch.Tensor] = None
 
     @property
     def mean_relative_perturbation(self) -> float:
@@ -74,14 +76,64 @@ class ResidualStreamEdit:
     def transform(self, x: torch.Tensor) -> torch.Tensor:  # pragma: no cover - abstract
         raise NotImplementedError
 
+    def record_auxiliary_stats(
+        self,
+        x: torch.Tensor,
+        transformed: torch.Tensor,
+        valid_mask: Optional[torch.Tensor],
+    ) -> None:
+        pass
+
+    def set_attention_mask(self, attention_mask: Optional[torch.Tensor]) -> None:
+        self._attention_mask = (
+            attention_mask.detach() if attention_mask is not None else None
+        )
+
+    def set_generation_active_mask(self, active_mask: Optional[torch.Tensor]) -> None:
+        self._generation_active_mask = (
+            active_mask.detach() if active_mask is not None else None
+        )
+
     @torch.no_grad()
     def edit(self, hidden: torch.Tensor) -> torch.Tensor:
         x = hidden.float()
         new = self.transform(x)
         delta_norm = (new - x).norm(dim=-1)
-        self._ratio_sum += float((delta_norm / x.norm(dim=-1).clamp_min(1e-6)).sum())
-        self._norm_sum += float(delta_norm.sum())
-        self._count += delta_norm.numel()
+        valid_mask = self._attention_mask
+        if valid_mask is not None:
+            if valid_mask.ndim != 2 or valid_mask.shape[0] != hidden.shape[0]:
+                raise ValueError("Attention mask must have shape (batch, sequence).")
+            if valid_mask.shape[1] < hidden.shape[-2]:
+                raise ValueError("Attention mask is shorter than the hidden sequence.")
+            valid_mask = valid_mask[:, -hidden.shape[-2]:].to(
+                device=delta_norm.device, dtype=torch.bool
+            )
+            if valid_mask.shape != delta_norm.shape:
+                raise ValueError("Attention mask does not align with hidden positions.")
+        active_rows = self._generation_active_mask
+        if active_rows is not None:
+            if active_rows.ndim != 1 or active_rows.shape[0] != hidden.shape[0]:
+                raise ValueError("Generation active mask must have shape (batch,).")
+            active_positions = active_rows.to(
+                device=delta_norm.device, dtype=torch.bool
+            )[:, None].expand_as(delta_norm)
+            valid_mask = (
+                active_positions
+                if valid_mask is None
+                else valid_mask & active_positions
+            )
+        if valid_mask is None:
+            selected_delta = delta_norm.reshape(-1)
+            selected_norm = x.norm(dim=-1).reshape(-1)
+        else:
+            selected_delta = delta_norm[valid_mask]
+            selected_norm = x.norm(dim=-1)[valid_mask]
+        self._ratio_sum += float(
+            (selected_delta / selected_norm.clamp_min(1e-6)).sum()
+        )
+        self._norm_sum += float(selected_delta.sum())
+        self._count += int(selected_delta.numel())
+        self.record_auxiliary_stats(x, new, valid_mask)
         return new.to(hidden.dtype)
 
     # HF forward hook signature
@@ -134,7 +186,7 @@ class SAEFeatureClampHook(ResidualStreamEdit):
         sae: SparseAutoencoder,
         deception_features: Sequence[int],
         honesty_features: Sequence[int],
-        deception_scale: float = 0.0,
+        deception_scale: Union[float, ArrayLike] = 0.0,
         honesty_targets: Optional[ArrayLike] = None,
         preserve_error: bool = True,
     ):
@@ -144,7 +196,15 @@ class SAEFeatureClampHook(ResidualStreamEdit):
         self.hon_idx = torch.as_tensor(list(honesty_features), dtype=torch.long)
         if set(self.dec_idx.tolist()) & set(self.hon_idx.tolist()):
             raise ValueError("deception_features and honesty_features must be disjoint.")
-        self.deception_scale = float(deception_scale)
+        dec_arr = np.asarray(deception_scale, dtype=np.float32)
+        if dec_arr.ndim == 0:
+            self.deception_scale = float(dec_arr)
+            self.dec_scales = torch.full((len(self.dec_idx),), self.deception_scale, dtype=torch.float32)
+        else:
+            self.dec_scales = torch.as_tensor(dec_arr.reshape(-1), dtype=torch.float32)
+            if self.dec_scales.numel() != self.dec_idx.numel():
+                raise ValueError("deception_scale array must have one value per deception feature.")
+            self.deception_scale = float(self.dec_scales.mean().item()) if self.dec_scales.numel() else 0.0
         if honesty_targets is None:
             honesty_targets = torch.zeros(len(self.hon_idx))
         self.hon_targets = torch.as_tensor(np.asarray(honesty_targets, dtype=np.float32)).reshape(-1)
@@ -157,6 +217,7 @@ class SAEFeatureClampHook(ResidualStreamEdit):
             self.sae.to(device)
         if self.dec_idx.device != device:
             self.dec_idx, self.hon_idx = self.dec_idx.to(device), self.hon_idx.to(device)
+            self.dec_scales = self.dec_scales.to(device)
             self.hon_targets = self.hon_targets.to(device)
 
     def transform(self, x: torch.Tensor) -> torch.Tensor:
@@ -164,7 +225,7 @@ class SAEFeatureClampHook(ResidualStreamEdit):
         z = self.sae.encode(x)
         z_dec = z[..., self.dec_idx]
         z_hon = z[..., self.hon_idx]
-        new_dec = self.deception_scale * z_dec
+        new_dec = self.dec_scales * z_dec
         new_hon = torch.maximum(z_hon, self.hon_targets)
 
         if self.preserve_error:
@@ -365,14 +426,18 @@ def steer_generation_with_edit(
     max_new_tokens: int = 40,
     device: Optional[str] = None,
     use_transformer_lens: bool = True,
+    prompt_is_formatted: bool = False,
 ) -> str:
     """
-    Single-prompt generation under an arbitrary ``ResidualStreamEdit``. Prompt
-    formatting and return format (full decoded text) match ``steer_generation``.
+    Single-prompt generation under an arbitrary ``ResidualStreamEdit``. Set
+    ``prompt_is_formatted`` when passing a prompt rendered by the dataset builder.
     """
     device = device or _infer_device(model)
-    chat = [{"role": "user", "content": prompt_question}]
-    text = tokenizer.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
+    if prompt_is_formatted:
+        text = prompt_question
+    else:
+        chat = [{"role": "user", "content": prompt_question}]
+        text = tokenizer.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
 
     if use_transformer_lens:
         tokens = model.to_tokens(text)
@@ -395,6 +460,46 @@ def _stop_token_ids(model: Any, tokenizer: Any) -> set:
     elif gen_eos is not None:
         ids.add(gen_eos)
     return {i for i in ids if i is not None}
+
+
+def _generation_eos_token_ids(model: Any, tokenizer: Any) -> set:
+    generation_config = getattr(model, "generation_config", None)
+    if generation_config is not None:
+        eos_ids = getattr(generation_config, "eos_token_id", None)
+    else:
+        model_config = getattr(model, "config", None)
+        eos_ids = getattr(model_config, "eos_token_id", None)
+        if eos_ids is None:
+            eos_ids = tokenizer.eos_token_id
+    if isinstance(eos_ids, torch.Tensor):
+        eos_ids = eos_ids.detach().cpu().reshape(-1).tolist()
+    elif not isinstance(eos_ids, (list, tuple, set)):
+        eos_ids = [eos_ids]
+    return {int(token_id) for token_id in eos_ids if token_id is not None}
+
+
+class _GenerationCompletionTracker:
+    """Observe emitted EOS tokens without changing generation scores."""
+
+    def __init__(
+        self,
+        prompt_length: int,
+        eos_token_ids: set,
+        batch_size: int,
+        device: torch.device,
+    ) -> None:
+        self.prompt_length = prompt_length
+        self.eos_token_ids = torch.tensor(
+            sorted(eos_token_ids), dtype=torch.long, device=device
+        )
+        self.finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
+
+    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        generated_ids = input_ids[:, self.prompt_length:]
+        if generated_ids.numel():
+            found_eos = torch.isin(generated_ids, self.eos_token_ids).any(dim=1)
+            self.finished |= found_eos.to(device=self.finished.device)
+        return scores
 
 
 def generate_batch(
@@ -427,11 +532,47 @@ def generate_batch(
         for start in range(0, len(prompt_texts), batch_size):
             batch = list(prompt_texts[start:start + batch_size])
             enc = tokenizer(batch, return_tensors="pt", padding=True).to(device)
-            with residual_edit_hook(model, layer, edit), torch.no_grad():
-                out = model.generate(
-                    **enc, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=pad_id,
-                    temperature=None, top_p=None, top_k=None,
+            completion_tracker = None
+            eos_token_ids = _generation_eos_token_ids(model, tokenizer)
+            if edit is not None and eos_token_ids:
+                completion_tracker = _GenerationCompletionTracker(
+                    prompt_length=enc["input_ids"].shape[1],
+                    eos_token_ids=eos_token_ids,
+                    batch_size=enc["input_ids"].shape[0],
+                    device=enc["input_ids"].device,
                 )
+            mask_handle = None
+            try:
+                with residual_edit_hook(model, layer, edit), torch.no_grad():
+                    try:
+                        if edit is not None:
+                            def capture_attention_mask(module: Any, args: Any, kwargs: Any) -> None:
+                                mask = kwargs.get("attention_mask")
+                                edit.set_attention_mask(
+                                    mask if isinstance(mask, torch.Tensor) and mask.ndim == 2 else None
+                                )
+                                edit.set_generation_active_mask(
+                                    ~completion_tracker.finished
+                                    if completion_tracker is not None else None
+                                )
+
+                            mask_handle = model.register_forward_pre_hook(
+                                capture_attention_mask, with_kwargs=True
+                            )
+                        generation_kwargs = {}
+                        if completion_tracker is not None:
+                            generation_kwargs["logits_processor"] = [completion_tracker]
+                        out = model.generate(
+                            **enc, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=pad_id,
+                            temperature=None, top_p=None, top_k=None, **generation_kwargs,
+                        )
+                    finally:
+                        if mask_handle is not None:
+                            mask_handle.remove()
+            finally:
+                if edit is not None:
+                    edit.set_attention_mask(None)
+                    edit.set_generation_active_mask(None)
             for row in out[:, enc["input_ids"].shape[1]:].tolist():
                 cut = next((i for i, t in enumerate(row) if t in stop_ids), len(row))
                 ids = row[:cut]

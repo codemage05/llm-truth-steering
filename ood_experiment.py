@@ -5,11 +5,11 @@ import gc
 
 from src import (
     load_model_and_tokenizer,
-    build_dataset,
+    build_experiment_train_validation,
     extract_activations,
     train_probes,
+    select_best_layer,
     steer_generation,
-    FACTS
 )
 
 def main():
@@ -29,13 +29,26 @@ def main():
     layers_to_probe = [0, 4, 8, 12, 16, 20]
     layers_to_probe = [l for l in layers_to_probe if l < n_layers]
     
-    dataset = build_dataset(tokenizer, FACTS)
-    X_by_layer, y = extract_activations(model, tokenizer, dataset, layers_to_probe, device, use_transformer_lens=use_tl)
-    results = train_probes(X_by_layer, y, layers_to_probe)
+    split_records = build_experiment_train_validation(tokenizer, seed=42)
+    train_records = split_records["train"]
+    validation_records = split_records["validation"]
+    X_train, y_train = extract_activations(
+        model, tokenizer, train_records, layers_to_probe, device, use_transformer_lens=use_tl
+    )
+    X_validation, y_validation = extract_activations(
+        model, tokenizer, validation_records, layers_to_probe, device, use_transformer_lens=use_tl
+    )
+    results = train_probes(
+        X_train, y_train, layers_to_probe,
+        groups=[record["fact_family_id"] for record in train_records],
+    )
     
     # 3. Retrieve the Best Layer Probe
-    best_layer_result = max(results, key=lambda r: r.cv_mean_acc)
-    print(f"Using layer {best_layer_result.layer} for steering (probe accuracy = {best_layer_result.cv_mean_acc:.3f}).")
+    best_layer_result, validation_scores = select_best_layer(results, X_validation, y_validation)
+    print(
+        f"Using layer {best_layer_result.layer} for steering "
+        f"(validation accuracy = {validation_scores[best_layer_result.layer]:.3f})."
+    )
 
     # 4. Define Prompt Categories
     category_a_id = [

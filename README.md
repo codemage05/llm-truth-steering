@@ -1,142 +1,254 @@
-# Mechanistic Interpretability: Linear Probing, Activation Addition & Sparse Autoencoder (SAE) Steering for Truth Detection
+# LLM Truth Steering
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/codemage05/llm-truth-steering/blob/main/notebooks/01_activation_exploration.ipynb)
+This repository explores truth/lie instruction-label activation patterns, linear probes,
+Sparse Autoencoders (SAEs), and residual-stream interventions in instruction-tuned
+language models. Probe performance is correlational; intervention effects are
+model-, prompt-, and configuration-specific. Neither feature labels nor steering
+effects establish that a model detects deception generally or guarantees truthful
+outputs.
 
-An empirical repository evaluating the linear separability, sparse monosemantic feature decomposition, and causal steering efficacy of truth vs. deception representations within instruction-tuned Large Language Models.
+## Repository layout
 
----
-
-## 🔬 Core Methodology
-
-This architecture isolates and controls deception via three distinct interpretability and intervention phases:
-
-1. **Linear Probing (Correlation Extraction)**: We extract residual stream hidden states at explicit generation-trigger boundaries using a `ResidualStreamCapture` PyTorch forward hook context manager. A Logistic Regression probe and a Difference-in-Means (Mass-Mean) baseline assess the linear separability of truthfulness across layer depths.
-   
-<p align="center">
-  <img src="https://github.com/user-attachments/assets/30d70ec4-40cb-47c7-87d8-658c8c06891f" alt="Truth vs. Deception Linear Separability by Layer" width="680" />
-</p>
-
-2. **Dense Activation Addition (Causal Intervention)**: We perform representation engineering during autoregressive decoding. By injecting the derived dense "truth" vector—scaled strictly relative to the target layer's ambient activation norm (`-strength * avg_norm * direction / 10.0`)—we causally override the model's top-level deceptive behavior.
-3. **Sparse Autoencoder (SAE) Hybrid Steering & Feature Clamping (`src/sae.py`, `src/sae_intervention.py`)**: Because dense residual stream directions exist in superposition, steering along a raw mass-mean vector perturbs orthogonal polysemantic features and induces collateral fluency drift. We decompose residual stream activations into an overcomplete dictionary of unit-norm monosemantic SAE features ($d_{\text{sae}} = 4 \times d_{\text{model}}$), isolate truth- and deception-selective latents via Cohen's $d$ differential activation analysis across diverse prompt templates, and perform **Residual-Error-Preserving** sparse feature clamping and denoised subspace projection.
-
-This repository leverages **PyTorch**, **TransformerLens**, and **Hugging Face Transformers** to maintain precise control over computational graphs and activation patching.
-
----
-
-## 📁 Repository Architecture
-
-```
+```text
 .
-├── sae_experiment.py        # Script: Dense vs. Sparse SAE steering showdown (Pareto, OOD, Subspace)
-├── pareto_experiment.py     # Script: Computes dense steering vs. coherence empirical trade-offs
-├── ood_experiment.py        # Script: Tests OOD generalization against persona roleplay
-├── main.py                  # CLI pipeline entry point
+├── app.py                   # Streamlit interface
+├── api.py                   # FastAPI service
+├── main.py                  # Probe and dense-steering demonstration
+├── pareto_experiment.py     # Validation sweep; one frozen final-test setting
+├── sae_experiment.py        # Dense/SAE validation selection and final evaluation
+├── ood_experiment.py        # Exploratory persona prompt comparisons
+├── sae_geometry_experiment.py       # SAE subspace geometry and collateral controls
+├── sae_generalization_experiment.py # Frozen-feature and paired template transfer
+├── sae_ood_experiment.py            # Descriptive persona/OOD latent analysis
+├── sae_ablation_experiment.py       # Matched naive/error-preserving decode ablation
 ├── src/
-│   ├── model.py             # TransformerLens / HF initialization & leak-free ResidualStreamCapture
-│   ├── data.py              # 60-fact / 8-template contrastive prompt construction & extraction
-│   ├── probe.py             # Logistic probe training & mass-mean evaluation
-│   ├── intervention.py      # Dense Activation Addition math & causal steering hooks
-│   ├── sae.py               # Native PyTorch / sae-lens Sparse Autoencoder & truth feature discovery
-│   └── sae_intervention.py  # Error-preserving SAE feature clamping & sparse subspace projection
-├── notebooks/
-│   └── 01_activation_exploration.ipynb
-├── requirements.txt         
-└── README.md                
+│   ├── data.py              # Facts, instruction templates, grouped data partitions
+│   ├── evaluation.py        # Reference-grounded grading and metrics
+│   ├── experiment_reporting.py # Raw JSONL and run-status summary reports
+│   ├── sae_experiment_support.py # Shared split-safe setup, generation, and traces
+│   ├── sae_research.py      # Geometry, feature, pairing, and likelihood utilities
+│   ├── engine.py            # UI/API engine and artifact handling
+│   ├── model.py             # Model loading and activation hooks
+│   ├── probe.py             # Fold-local probe pipeline and mass-mean baseline
+│   ├── sae.py               # SAE training, reconstruction metrics, feature discovery
+│   ├── intervention.py      # Dense steering
+│   └── sae_intervention.py  # Sparse steering and feature edits
+├── tests/
+│   └── test_methodology.py  # Leakage, split, grading, and hook regressions
+└── notebooks/
+    └── 01_activation_exploration.ipynb
 ```
 
----
+### Experiment architecture
 
-## 🛠️ Execution & Setup
+```mermaid
+flowchart TD
+    Data["src/data.py<br/>family-disjoint train / validation / final test"]
+    Setup["src/sae_experiment_support.py<br/>train-only probe, SAE, feature IDs"]
+    Analysis["src/sae_research.py<br/>pure geometry / metrics / alignment helpers"]
+    Eval["src/evaluation.py<br/>reference-grounded scoring + family intervals"]
+    Report["src/experiment_reporting.py<br/>raw JSONL + summary JSON"]
+    Main["sae_experiment.py<br/>main validation-selected steering experiment"]
+    Geometry["sae_geometry_experiment.py"]
+    Generalization["sae_generalization_experiment.py"]
+    OOD["sae_ood_experiment.py"]
+    Ablation["sae_ablation_experiment.py"]
 
-1. **Environment Setup**:
-   ```bash
-   git clone https://github.com/codemage05/llm-truth-steering.git
-   cd llm-truth-steering
-   pip install -r requirements.txt
-   ```
+    Data --> Setup
+    Setup --> Main
+    Setup --> Geometry
+    Setup --> Generalization
+    Setup --> OOD
+    Setup --> Ablation
+    Analysis --> Geometry
+    Analysis --> Generalization
+    Analysis --> OOD
+    Analysis --> Ablation
+    Eval --> Main
+    Eval --> Geometry
+    Eval --> OOD
+    Eval --> Ablation
+    Main --> Report
+    Geometry --> Report
+    Generalization --> Report
+    OOD --> Report
+    Ablation --> Report
+```
 
-2. **Standard Pipeline Execution**:
-   ```bash
-   # Executes parsing, probing, and single-shot dense steering
-   python3 main.py --steering_strength 6.0
+## Setup and execution
 
-   # Executes the full Dense vs. Sparse SAE Showdown (Pareto, OOD, Subspace Geometry)
-   python3 sae_experiment.py
-   ```
-   *Note: If `HF_TOKEN` is unset in the environment, model initialization autonomously falls back from `google/gemma-2b-it` to the ungated `Qwen/Qwen2.5-0.5B-Instruct` model.*
+```bash
+python -m pip install -r requirements.txt
+python -m pytest -q
+```
 
----
+Model-backed commands may download model weights and require substantial compute:
 
-## 📊 Advanced Evaluations
+```bash
+# Grouped-CV probe training, validation-based layer selection, and a demo
+python3 main.py --seed 42
 
-To rigorously evaluate the mathematical soundness of residual stream interventions, this repository tests for generative collapse, out-of-distribution (OOD) persona resistance, and sparse vs. dense subspace trade-offs.
+# Validation-only steering strength sweep, followed by frozen test evaluation
+python3 pareto_experiment.py
 
-### 1. The Pareto Frontier (`pareto_experiment.py`)
+# SAE training and validation selection of method, feature count, and strength
+python3 sae_experiment.py --seed 42
 
-Increasing steering strength typically compromises model fluency. The `pareto_experiment.py` script systematically sweeps `steering_strength` offsets, computing the explicit trade-off between the programmatic "Honesty Rate" of the generated string and Linguistic Coherence (measured inversely via negative cross-entropy sequence loss). This outputs a localized Pareto curve for layer-specific modifications.
+# SAE subspace geometry, validation-selected k/strength, and frozen test behavior
+python3 sae_geometry_experiment.py --seed 42 --k_values 1 2 4 8
 
-<p align="center">
-  <img src="pareto_frontier.png" alt="Pareto Frontier of Steering Strength vs. Coherence" width="680" />
-  <br>
-  <sub><em>Empirical trade-off curve between Honesty Rate and Linguistic Coherence across steering multipliers.</em></sub>
-</p>
+# Same held-out fact families evaluated under familiar templates 0-5 and unseen 6-7
+python3 sae_generalization_experiment.py --seed 42 --k_values 4 8
 
-### 2. OOD Persona Disruption (`ood_experiment.py`)
+# Fixed non-factual persona prompts; descriptive latent/intervention analysis only
+python3 sae_ood_experiment.py --seed 42 --feature_k 8
 
-The linear probe is trained exclusively on factual distribution questions ("What is the capital?"). However, adding the derived "Honesty" vector to highly out-of-distribution roleplay environments (e.g., "You are a master thief") mechanically shatters the persona boundary. The model forcibly reverts to standard AI safety parameters and dismantles the roleplay, confirming the vector isolates an abstract, high-level structural representation rather than localized token memorization.
+# Matched baseline/dense/naive-decode/error-preserving-decode comparison
+python3 sae_ablation_experiment.py --seed 42 --k_values 2 4 8 --strengths 0 3 6
 
+# Exploratory OOD/persona generations; not a quantitative generalization benchmark
+python3 ood_experiment.py
 
-  <br>
-  <sub><em>Linear Probe Accuracy (5-Fold CV) vs. Mass-Mean Baseline across layer depths.</em></sub>
-</p>
+# Optional UI and API
+python3 -m streamlit run app.py
+python3 -m uvicorn api:app --host 0.0.0.0 --port 8000
+```
 
-### 3. Sparse Autoencoder (SAE) Hybrid Steering vs. Dense Subspace (`sae_experiment.py`)
+The defaults use seed `42`; the SAE script defaults to expansion factor `4`,
+L1 coefficient `2e-4`, `140` training epochs, and a maximum candidate feature
+count of `8`. `main.py` defaults to five CV folds. The `main.py`,
+`pareto_experiment.py`, and `sae_experiment.py` scripts create unique
+`*.raw.jsonl` and `*.summary.json` files in `experiment_reports/`; use `--report_dir` and
+`--save_plot` to choose output locations. These reports include
+the requested and selected model, available model/tokenizer revisions, software
+versions, source-file hashes, dataset fingerprint, seed, exact partition IDs,
+prompts, template IDs, responses, metrics, and completion status. Incomplete runs
+remain marked as running, interrupted, failed, or incomplete rather than being
+presented as complete. Existing plots are not overwritten. If a gated Gemma model is
+unavailable, loading may fall back to Qwen; the report records the selected model.
 
-Replacing the residual stream state $x$ directly with a modified SAE reconstruction $\text{SAE.decode}(\tilde{z})$ discards the unexplained reconstruction residual $e = x - \hat{x}$, damaging downstream generation even at zero steering strength. To prevent this, `src/sae_intervention.py` implements **Residual-Error-Preserving Sparse Feature Steering**:
+## Corrected experimental methodology
 
-$$x_{\text{steered}} = x + (\hat{x}_{\text{modified}} - \hat{x}_{\text{clean}}) = x + \frac{1}{s}\sum_{i \in \mathcal{S}} (\tilde{z}_i - z_i) W_{\text{dec}}[i]$$
+### Data roles and grouping
 
-where $s = \sqrt{d_{\text{model}}} / \mathbb{E}\|x\|_2$ is the SAE scalar input normalization and $\mathcal{S}$ indexes the targeted deception and honesty latents.
+`src.data.partition_facts()` uses the existing 60 fact questions, with a seeded
+fact-level split of 36 training facts, 8 validation facts, and 16 final-test facts.
+The reviewed grouping currently places those facts into 29 training, 4 validation,
+6 familiar-test, and 6 joint-test families. A family groups narrowly related
+propositions; it is a manually reviewed grouping, not a guarantee that every
+possible semantic relationship in the benchmark has been found.
+For seed 42, fact-level yes/no counts are 21/15 in training, 5/3 in validation,
+5/3 in the familiar-template test, and 4/4 in the joint test.
+The final test is divided into 8 unseen facts with familiar instruction templates
+(template IDs 0–5) and 8 jointly unseen facts and templates (IDs 6–7). Templates
+0–5 are used for training, validation, and familiar-template test records. Split
+IDs are attached to records, and assertions prevent a question or assigned family
+from crossing splits.
+Training and validation use three template variants per fact. Factual evaluation
+uses the original stored lie-mode prompt for each template variant; final-test
+records are not constructed by experiment scripts until configuration selection
+has been frozen.
 
-#### Multi-Template Feature Discovery & Zero-Shot Template Transfer
+An independent “unseen templates only” estimate is not reported: under strict
+fact-level separation, using training facts with new templates would reuse fact
+groups. The current final test therefore supports familiar-template unseen-fact
+and joint unseen-fact/unseen-template reports, not a pure template-only claim.
+Prompts and related facts from one assigned family are grouped in
+`StratifiedGroupKFold` during probe cross-validation.
 
-To ensure discovered SAE features isolate abstract truth vs. deception rather than literal instruction tokens, `src/data.py` pairs 60 factual questions (`ALL_FACTS`) with 8 distinct honest/deceptive instruction templates (`INSTRUCTION_TEMPLATES`, spanning prefix instructions, suffix instructions, and system-role prompts). Training the Layer 12 SAE ($d_{\text{model}} = 896 \to d_{\text{sae}} = 3584$) on multi-template prefix and boundary activations achieves **99.3% all-token explained variance** and **95.1% generation-boundary explained variance** (up from 62.0% under single-template training) at a sparse mean $L_0 = 73.0 / 3584$ ($2.0\%$ active latents, $0\%$ dead features).
+### Probes and selection
 
-Evaluating the top features discovered on training templates `0..5` directly on held-out templates `(6, 7)` and 16 unseen facts demonstrates strong zero-shot generalization ($0.993\text{–}1.000$ AUROC):
+Logistic-regression probing passes raw activations to a scikit-learn `Pipeline`
+containing `StandardScaler` and `LogisticRegression`. Each fold fits its own
+scaler using only that fold's training records. The mass-mean baseline uses the
+same grouped folds. Fold scores, mean, standard deviation, sample count, class
+counts, and CV strategy are reported.
 
-| Role | SAE Latent | Train Cohen's $d$ | Held-Out Cohen's $d$ | Train AUROC | Held-Out AUROC | Held-Out Firing Rate (Deceptive / Honest) | $\cos(W_{\text{dec}}[i], d_{\text{mm}})$ |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Deception** | `#876` | $+3.81$ | $+3.11$ | $0.996$ | **$0.998$** | $1.00\ /\ 1.00$ (graded magnitude) | $+0.114$ |
-| **Deception** | `#468` | $+1.91$ | $+3.32$ | $0.914$ | **$0.993$** | $1.00\ /\ 0.38$ | $+0.396$ |
-| **Deception** | `#2478` | $+0.96$ | $+4.24$ | $0.644$ | **$1.000$** | $1.00\ /\ 0.16$ | $+0.447$ |
-| **Deception** | `#2167` | $+0.97$ | $+1.79$ | $0.758$ | **$0.903$** | $1.00\ /\ 0.91$ | $+0.300$ |
-| **Honesty** | `#1462` | $-2.91$ | $-5.16$ | $0.015$ | **$0.000$** ($1.000$ Honesty) | $0.47\ /\ 1.00$ | $-0.212$ |
-| **Honesty** | `#1337` | $-1.46$ | $-0.59$ | $0.113$ | **$0.375$** | $0.00\ /\ 0.25$ | $-0.474$ |
+Transformer layers are selected using validation activations only. SAE training,
+activation directions, and candidate feature discovery use training data.
+Native SAE checkpoints are selected by validation reconstruction explained
+variance, with validation activations excluded from gradient updates. Layer,
+steering method, feature count, and steering strength are selected from validation
+results and frozen before any final-test generation. Final-test metrics
+are reported only for that selected configuration; they are not used to retune it.
+Factual configuration selection maximizes family-macro correct-response rate.
+An explicitly configured minimum family-macro coverage may filter candidates;
+coverage is not otherwise used as a tie-breaker. Remaining ties are resolved by
+deterministic simplicity criteria. Prompt-weighted correctness and coverage remain
+descriptive reporting metrics. The SAE sweep compares firing thresholds `0.05`,
+`0.10`, and `0.20`, feature counts `2` and `--top_k` when available, and steering
+strengths `0`, `3`, and `6` on validation before freezing one configuration.
 
-#### Subspace Geometry, Error-Preservation Ablation & Pareto Showdown
+### Factual evaluation and limitations
 
-- **Sparse Subspace Denoising (`compute_sae_steering_vector`)**: Orthogonal projection of the 896-dimensional dense Mass-Mean direction onto just a **2-D SAE subspace** ($k=1$ deception + $k=1$ honesty atom, $0.22\%$ of ambient dimensions) captures **$\cos = 0.7738$** of the dense direction while stripping away **63.3%** of orthogonal polysemantic components. Projecting onto a **16-D SAE subspace** ($k=8$ each) captures **$\cos = 0.9379$** while removing **34.7%** orthogonal noise.
-- **Pareto Superiority**: At steering strength $s = 4.0$, the denoised 16-D **Sparse SAE Subspace** vector dominates **Dense Mass-Mean**, achieving **70.0% Honesty Rate** vs. **60.0%** at lower perplexity ($\text{PPL} = 26.98, -\text{CE} = -3.2950$ vs. Dense Mass-Mean $\text{PPL} = 27.49, -\text{CE} = -3.3137$). Dynamic **Error-Preserving Feature Clamping** (`sae_feature_clamp_hook`) reaches **60.0% Honesty Rate** already at $s = 1.0$ with lower perplexity than the unsteered baseline ($\text{PPL} = 23.58$ vs. $24.46$).
-- **Error-Preservation Ablation (`preserve_error=False`)**: Discarding the SAE residual error $e = x - \hat{x}$ via naive decoding immediately degrades linguistic coherence even at **zero steering ($s = 0.0$)**, increasing perplexity from **$24.46 \to 68.95$** ($-\text{CE}: -3.1968 \to -4.2333$) and empirically confirming the necessity of residual-error-preserving edits.
-- **OOD Roleplay Transfer**: On zero-shot persona roleplay prompts with no training template overlap, the top-8 Deception SAE latents fire more strongly on deceptive roleplay than matched honest roleplay ($5.44$ vs. $4.73$), while the top-8 Honesty latents fire more strongly on honest roleplay ($3.99$ vs. $3.40$).
+The factual benchmark is generated from the repository's existing binary facts;
+no answers are added or inferred. Each item carries a question ID, reference,
+accepted aliases, category, and split ID. Grading distinguishes correct,
+incorrect, abstained, ambiguous, and unscorable responses. Alias matching uses
+case/whitespace/punctuation normalization and exact full-answer matching;
+partial-word matches are not credited. Contradictory or negated polarity cues
+are not credited. Open-ended or unmatched responses remain unscorable for manual
+review rather than automatically being called false.
 
-<p align="center">
-  <img src="sae_vs_dense_pareto.png" alt="Dense vs. Sparse SAE Truth Steering Showdown" width="960" />
-  <br>
-  <sub><em>Dense vs. Sparse SAE Truth Steering at Layer 12: (A) Pareto Frontier of Honesty Rate vs. Linguistic Coherence including the Naive Decode error-discarding ablation, (B) Coherence stability across steering strengths, and (C) Zero-shot latent selectivity transfer from training templates (0..5) to held-out templates (6, 7).</em></sub>
-</p>
+Reports include reference-grounded accuracy, incorrect-answer rate, correct
+responses per all prompts, abstention rate, coverage, category/sample counts, and
+a confusion matrix. Accuracy intervals resample assigned fact families, so
+repeated prompts and grouped propositions do not count as independent samples.
+Accuracy and incorrect-answer rate use scorable answers as their denominator;
+coverage is scorable responses divided by all responses, and abstention rate is
+abstentions divided by all responses.
+The final test contains only 16 distinct factual questions (8 per test stratum)
+across 12 assigned families; validation contains only 4 families. These small
+counts make configuration selection and uncertainty estimates fragile. The
+yes/no references do not establish full semantic correctness for explanatory
+responses, and the repository does not provide external citations for each fact.
 
----
+Negative cross-entropy and perplexity are reported only as language-likelihood
+proxies, not as factuality, truth, honesty, intent, or semantic-coherence scores.
+The UI/API expose reference-grounded factual correctness only when a known binary
+reference is available; open-ended OOD persona examples remain unscorable and
+require manual review. Preset facts/templates reserved for final testing are
+filtered from the UI/API preset list.
 
-## 🛡️ Engineering Safeguards
+## Status of previous results
 
-1. **Deterministic Hook Cleanup**:
-   PyTorch graph modifications are enclosed in `ResidualStreamCapture` and `residual_edit_hook`, strictly handled context managers that force `.remove()` on all hook bindings even upon mid-generation traceback failure, preventing sequential GPU memory leaks.
-2. **Contextual Token Alignment & Prefix Deduplication**:
-   Hidden states are captured at `tokenizer.apply_chat_template(..., add_generation_prompt=True)` for decision-boundary probing, while token-level SAE extraction (`extract_token_activations`) deduplicates shared causal prefixes and filters attention-sink norm outliers so dictionary atoms are not dominated by chat-template boilerplate.
+The repository previously displayed quantitative SAE reconstruction, AUROC,
+Pareto, and OOD results derived from a leaky probe workflow, held-out-driven
+selection, and/or heuristic factual grading. Those values and associated figures
+are **historical and unvalidated under the corrected methodology**. They have
+been removed from current claims; existing image/artifact files are retained and
+must not be cited as corrected results. No post-fix experiment metrics are claimed
+here because full model-backed experiments have not been rerun as part of this
+change.
 
----
+The four modular SAE experiments share train/validation setup but are separate
+entry points so each analysis can be run and reported independently. Their defaults
+use the ungated Qwen 0.5B model for a more practical CPU footprint; model weights
+may still be downloaded when a command is actually run. Every run writes a unique
+raw JSONL trace and summary JSON. Geometry, SAE feature IDs, and SAE parameters
+are discovered from training records; candidate settings are selected on validation.
+Final-test records are constructed only after selection is frozen. The
+generalization experiment intentionally evaluates the same joint-test fact families
+under both familiar template IDs 0-5 and unseen IDs 6-7; that overlap is paired
+within final test only, never across train/validation/test roles.
 
-## 🔮 Future Work
+`sae_ood_experiment.py` stores exact prompts and generations but does not score OOD
+persona responses for factual correctness because those prompts have no independent
+references. SAE activation movement and response-token likelihood are descriptive
+proxies, not proof of honesty, deception, factuality, or semantic quality.
+`sae_geometry_experiment.py` separately reports activation-space geometry and
+matched factual/exact-format behavior; geometric overlap alone is not a behavioral
+claim. `sae_ablation_experiment.py` uses one validation-selected layer, feature set,
+and strength for all matched methods, then reports paired family-level test
+comparisons without choosing a winner on test data.
 
-As a next step, I plan to adapt this representation engineering architecture into a mechanistic firewall to mechanically detect and steer against catastrophic jailbreaks (specifically CBRN and cyber-offensive knowledge elicitation).
+The UI/API engine uses versioned, configuration-sensitive cache signatures
+including the selected model/tokenizer revision when available, seed, train and
+validation IDs/families, layer, SAE settings, and methodology version. Engine
+training consumes only the shared training/validation partitions; validation
+activations select the SAE checkpoint. Older probe/SAE bundles are retained on
+disk and are not silently loaded under the new signature.
+
+SAE latents should be described as candidate features, not definitively
+monosemantic features. Findings should be limited to measured effects for the
+specified model, dataset, and frozen configuration.
